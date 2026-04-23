@@ -1,29 +1,78 @@
-# MQL5 EA 代码模式参考
+# MQL5 EA 代码模式参考 v2.0
 
-生成可编译、无 bug 的 MQL5 Expert Advisor 代码的快速参考。
+生成可编译、无 bug 的 MQL5 Expert Advisor 代码的完整参考。
 
-## 目录
+## 核心原则
 
-1. [最小 EA 骨架](#最小-ea-骨架)
-2. [指标调用](#指标调用)
-3. [开平仓操作](#开平仓操作)
-4. [持仓检查](#持仓检查)
-5. [价格与点差工具](#价格与点差工具)
-6. [时间过滤](#时间过滤)
-7. [资金管理](#资金管理)
-8. [常见编译错误与解决](#常见编译错误与解决)
-9. [编码规范](#编码规范)
-10. [追踪止损](#追踪止损-trailing-stop)
-11. [多时间框架确认](#多时间框架确认-multi-timeframe-confirmation)
-12. [交易时段过滤](#交易时段过滤-session-filter)
-13. [回测性能准则](#回测性能准则-backtest-performance)
-14. [自定义指标增量计算](#自定义指标增量计算-incremental-indicator)
+1. **使用 `#include <Trade\Trade.mqh>`**，不要手动调用 OrderSend
+2. **用 `_Symbol` 代替硬编码品种名**
+3. **用 `PERIOD_CURRENT` 代替硬编码周期**
+4. **所有价格计算都用 `NormalizeDouble()`**
+5. **指标句柄在 OnInit 创建，OnDeinit 释放**
+6. **检查 CopyBuffer 返回值**，返回 < 0 时跳过信号判断
+7. **用 MagicNumber 区分仓位**
+8. **倒序遍历持仓列表**进行平仓操作
+9. **避免未来函数** — 用 `[1]`（前一 bar 已收盘数据）判断信号，不用 `[0]`（当前未收盘 bar）
+10. **统一信号枚举** — 用 `SIGNAL_BUY / SIGNAL_SELL / SIGNAL_NONE` 表达信号方向
 
 ---
 
-## 最小 EA 骨架
+## 目录
 
-每个 EA 都应该基于这个骨架来写，确保结构完整：
+1. [信号枚举与日志工具](#1-信号枚举与日志工具)
+2. [完整可编译 EA 模板](#2-完整可编译-ea-模板)
+3. [指标调用模式（三段式）](#3-指标调用模式三段式)
+4. [开平仓操作](#4-开平仓操作)
+5. [挂单操作](#5-挂单操作)
+6. [持仓检查](#6-持仓检查)
+7. [价格与止损工具](#7-价格与止损工具)
+8. [资金管理](#8-资金管理)
+9. [时间与时段过滤](#9-时间与时段过滤)
+10. [追踪止损](#10-追踪止损)
+11. [多时间框架确认](#11-多时间框架确认)
+12. [自定义指标增量计算](#12-自定义指标增量计算)
+13. [回测性能准则](#13-回测性能准则)
+14. [零笔交易排查清单](#14-零笔交易排查清单)
+15. [常见编译错误与解决](#15-常见编译错误与解决)
+
+---
+
+## 1. 信号枚举与日志工具
+
+每个 EA 都必须使用统一的信号枚举和日志函数。
+
+```mql5
+// === 信号方向枚举（全局定义）===
+enum ENUM_SIGNAL
+{
+   SIGNAL_NONE = 0,
+   SIGNAL_BUY  = 1,
+   SIGNAL_SELL = -1
+};
+
+// === 标准日志函数 ===
+void LogTrade(string action, double price, double sl, double tp, double lot)
+{
+   PrintFormat("[%s] %s Price=%.5f SL=%.5f TP=%.5f Lot=%.2f",
+              _Symbol, action, price, sl, tp, lot);
+}
+
+void LogSignal(string msg)
+{
+   PrintFormat("[%s][Signal] %s", _Symbol, msg);
+}
+
+void LogError(string context, int retcode, string desc)
+{
+   PrintFormat("[%s][ERROR] %s: code=%d %s", _Symbol, context, retcode, desc);
+}
+```
+
+---
+
+## 2. 完整可编译 EA 模板
+
+**这是核心模板。AI 只需要替换 5 个标记区域，其余代码保持不变。**
 
 ```mql5
 //+------------------------------------------------------------------+
@@ -33,39 +82,225 @@
 #property copyright "MT5 EA Toolkit"
 #property link      ""
 #property version   "1.00"
-#property description "策略描述：基于xxx理论的交易系统"
+#property description "策略描述"
 
 #include <Trade\Trade.mqh>
 
+// === 信号枚举 ===
+enum ENUM_SIGNAL { SIGNAL_NONE=0, SIGNAL_BUY=1, SIGNAL_SELL=-1 };
+
 // === 输入参数 ===
-input double   LotSize       = 0.1;     // 交易手数
-input int      StopLossPts   = 500;     // 止损点数 (0=禁用)
-input int      TakeProfitPts = 1000;    // 止盈点数 (0=禁用)
-input int      MagicNumber   = 12345;   // Magic Number
+input double   LotSize        = 0.1;
+input int      StopLossPts    = 500;     // 止损点数 (0=禁用)
+input int      TakeProfitPts  = 1000;    // 止盈点数 (0=禁用)
+input int      MagicNumber    = 12345;
+input bool     UseATRStops    = false;   // 使用ATR动态止损
+input double   ATR_SL_Multi   = 1.5;     // ATR止损倍数
+input double   ATR_TP_Multi   = 2.0;     // ATR止盈倍数
 
 // === 全局变量 ===
 CTrade trade;
 datetime lastBarTime;
 
+// ========================================================
+// 🔧 替换区1：指标句柄声明（全局）
+// ========================================================
+int ma_fast_handle;
+int ma_slow_handle;
+int atr_handle;
+
 //+------------------------------------------------------------------+
-//| Expert initialization function                                     |
+//| Expert initialization                                              |
 //+------------------------------------------------------------------+
 int OnInit()
 {
    trade.SetExpertMagicNumber(MagicNumber);
    trade.SetDeviationInPoints(10);
-   
-   // 初始化指标句柄等
-   
+
+   // ========================================================
+   // 🔧 替换区2：创建指标句柄
+   // ========================================================
+   ma_fast_handle = iMA(_Symbol, PERIOD_CURRENT, 10, 0, MODE_EMA, PRICE_CLOSE);
+   ma_slow_handle = iMA(_Symbol, PERIOD_CURRENT, 30, 0, MODE_EMA, PRICE_CLOSE);
+   atr_handle     = iATR(_Symbol, PERIOD_CURRENT, 14);
+
+   if(ma_fast_handle == INVALID_HANDLE ||
+      ma_slow_handle == INVALID_HANDLE ||
+      atr_handle == INVALID_HANDLE)
+   {
+      Print("Failed to create indicator handles");
+      return(INIT_FAILED);
+   }
+
    return(INIT_SUCCEEDED);
 }
 
 //+------------------------------------------------------------------+
-//| Expert deinitialization function                                    |
+//| Expert deinitialization                                             |
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
-   // 释放指标句柄等
+   // 🔧 替换区2对应：释放句柄
+   if(ma_fast_handle != INVALID_HANDLE) IndicatorRelease(ma_fast_handle);
+   if(ma_slow_handle != INVALID_HANDLE) IndicatorRelease(ma_slow_handle);
+   if(atr_handle != INVALID_HANDLE)     IndicatorRelease(atr_handle);
+}
+
+//+------------------------------------------------------------------+
+//| 检查入场信号                                                        |
+//+------------------------------------------------------------------+
+ENUM_SIGNAL CheckEntrySignal()
+{
+   // ========================================================
+   // 🔧 替换区3：入场信号逻辑
+   // ========================================================
+   double ma_fast[], ma_slow[];
+   ArraySetAsSeries(ma_fast, true);
+   ArraySetAsSeries(ma_slow, true);
+   if(CopyBuffer(ma_fast_handle, 0, 0, 3, ma_fast) < 3) return SIGNAL_NONE;
+   if(CopyBuffer(ma_slow_handle, 0, 0, 3, ma_slow) < 3) return SIGNAL_NONE;
+
+   // 快线上穿慢线 → 买入
+   if(ma_fast[2] <= ma_slow[2] && ma_fast[1] > ma_slow[1])
+   {
+      LogSignal("BUY: Fast MA crossed above Slow MA");
+      return SIGNAL_BUY;
+   }
+   // 快线下穿慢线 → 卖出
+   if(ma_fast[2] >= ma_slow[2] && ma_fast[1] < ma_slow[1])
+   {
+      LogSignal("SELL: Fast MA crossed below Slow MA");
+      return SIGNAL_SELL;
+   }
+
+   return SIGNAL_NONE;
+}
+
+//+------------------------------------------------------------------+
+//| 检查出场信号                                                        |
+//+------------------------------------------------------------------+
+ENUM_SIGNAL CheckExitSignal()
+{
+   // ========================================================
+   // 🔧 替换区4：出场信号逻辑（返回应平仓的方向）
+   // ========================================================
+   // 示例：反向交叉平仓（与入场相反）
+   double ma_fast[], ma_slow[];
+   ArraySetAsSeries(ma_fast, true);
+   ArraySetAsSeries(ma_slow, true);
+   if(CopyBuffer(ma_fast_handle, 0, 0, 3, ma_fast) < 3) return SIGNAL_NONE;
+   if(CopyBuffer(ma_slow_handle, 0, 0, 3, ma_slow) < 3) return SIGNAL_NONE;
+
+   // 快线下穿慢线 → 平多仓
+   if(ma_fast[2] >= ma_slow[2] && ma_fast[1] < ma_slow[1])
+      return SIGNAL_BUY;   // 返回要平掉的方向
+   // 快线上穿慢线 → 平空仓
+   if(ma_fast[2] <= ma_slow[2] && ma_fast[1] > ma_slow[1])
+      return SIGNAL_SELL;  // 返回要平掉的方向
+
+   return SIGNAL_NONE;
+}
+
+//+------------------------------------------------------------------+
+//| 计算止损止盈                                                        |
+//+------------------------------------------------------------------+
+void CalcSLTP(ENUM_SIGNAL signal, double &sl, double &tp)
+{
+   // ========================================================
+   // 🔧 替换区5：止损止盈计算
+   // ========================================================
+   double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   int digits   = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+
+   double sl_dist = 0, tp_dist = 0;
+
+   if(UseATRStops)
+   {
+      double atr_val[];
+      ArraySetAsSeries(atr_val, true);
+      if(CopyBuffer(atr_handle, 0, 0, 2, atr_val) < 2)
+      {
+         sl = 0; tp = 0; return;
+      }
+      if(atr_val[1] <= 0) { sl = 0; tp = 0; return; }
+      sl_dist = atr_val[1] * ATR_SL_Multi;
+      tp_dist = atr_val[1] * ATR_TP_Multi;
+   }
+   else
+   {
+      sl_dist = StopLossPts * point;
+      tp_dist = TakeProfitPts * point;
+   }
+
+   // 确保满足最小止损距离
+   int stops_level = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double min_dist = stops_level * point;
+   if(sl_dist > 0 && sl_dist < min_dist) sl_dist = min_dist;
+   if(tp_dist > 0 && tp_dist < min_dist) tp_dist = min_dist;
+
+   if(signal == SIGNAL_BUY)
+   {
+      sl = (sl_dist > 0) ? NormalizeDouble(ask - sl_dist, digits) : 0;
+      tp = (tp_dist > 0) ? NormalizeDouble(ask + tp_dist, digits) : 0;
+   }
+   else
+   {
+      sl = (sl_dist > 0) ? NormalizeDouble(bid + sl_dist, digits) : 0;
+      tp = (tp_dist > 0) ? NormalizeDouble(bid - tp_dist, digits) : 0;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| 持仓检查                                                           |
+//+------------------------------------------------------------------+
+bool HasOpenPosition()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0
+         && PositionGetString(POSITION_SYMBOL) == _Symbol
+         && PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+         return true;
+   }
+   return false;
+}
+
+int CountPositions(ENUM_POSITION_TYPE type)
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0
+         && PositionGetString(POSITION_SYMBOL) == _Symbol
+         && PositionGetInteger(POSITION_MAGIC) == MagicNumber
+         && PositionGetInteger(POSITION_TYPE) == type)
+         count++;
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| 平仓指定方向的持仓                                                   |
+//+------------------------------------------------------------------+
+void ClosePositions(ENUM_POSITION_TYPE type)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0
+         && PositionGetString(POSITION_SYMBOL) == _Symbol
+         && PositionGetInteger(POSITION_MAGIC) == MagicNumber
+         && PositionGetInteger(POSITION_TYPE) == type)
+      {
+         if(!trade.PositionClose(ticket))
+            LogError("PositionClose", (int)trade.ResultRetcode(),
+                     trade.ResultRetcodeDescription());
+      }
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -73,152 +308,251 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   // 只在新 K 线开盘时处理（避免重复信号）
+   // 只在新 K 线开盘时处理
    datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
    if(currentBarTime == lastBarTime) return;
    lastBarTime = currentBarTime;
 
-   // === 策略逻辑 ===
-   // 1. 获取指标值
-   // 2. 检查入场条件
-   // 3. 检查出场条件
-   // 4. 执行交易
+   // 1. 先检查出场
+   ENUM_SIGNAL exitSig = CheckExitSignal();
+   if(exitSig == SIGNAL_BUY)
+      ClosePositions(POSITION_TYPE_BUY);
+   else if(exitSig == SIGNAL_SELL)
+      ClosePositions(POSITION_TYPE_SELL);
+
+   // 2. 检查是否已有持仓
+   if(HasOpenPosition()) return;
+
+   // 3. 检查入场信号
+   ENUM_SIGNAL entrySig = CheckEntrySignal();
+   if(entrySig == SIGNAL_NONE) return;
+
+   // 4. 计算止损止盈
+   double sl = 0, tp = 0;
+   CalcSLTP(entrySig, sl, tp);
+
+   // 5. 下单
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   bool result = false;
+   if(entrySig == SIGNAL_BUY)
+   {
+      LogTrade("BUY", ask, sl, tp, LotSize);
+      result = trade.Buy(LotSize, _Symbol, ask, sl, tp, "Buy signal");
+   }
+   else if(entrySig == SIGNAL_SELL)
+   {
+      LogTrade("SELL", bid, sl, tp, LotSize);
+      result = trade.Sell(LotSize, _Symbol, bid, sl, tp, "Sell signal");
+   }
+
+   if(!result)
+      LogError("OrderSend", (int)trade.ResultRetcode(),
+               trade.ResultRetcodeDescription());
 }
 //+------------------------------------------------------------------+
 ```
 
-**注意事项**：
-- Magic Number 用来区分不同 EA 的订单，每个 EA 必须唯一
-- `PERIOD_CURRENT` 表示当前图表周期，回测时会自动使用 INI 配置中的周期
-- 始终在新 K 线开盘处理信号，除非策略特别需要 tick 级处理
+**使用说明**：AI 只需修改 5 个 🔧 标记区域：
+1. **替换区1**：声明策略所需的指标句柄（全局变量）
+2. **替换区2**：在 OnInit 中创建句柄，在 OnDeinit 中释放
+3. **替换区3**：入场信号逻辑，返回 `SIGNAL_BUY / SIGNAL_SELL / SIGNAL_NONE`
+4. **替换区4**：出场信号逻辑，返回要平掉的持仓方向
+5. **替换区5**：止损止盈计算方式
+
+其余代码（持仓管理、下单、日志、错误处理）**不需要修改**。
 
 ---
 
-## 指标调用
+## 3. 指标调用模式（三段式）
 
-MQL5 中使用指标的标准模式：**先建句柄，再用 CopyBuffer 获取值**。
+**关键规则**：每个指标调用必须分三步，分散在三个位置。
+
+### MA（移动平均线）
 
 ```mql5
-// === 移动平均线 ===
-int ma_handle = iMA(_Symbol, PERIOD_CURRENT, 14, 0, MODE_EMA, PRICE_CLOSE);
+// ── 第1步：全局声明（文件顶部）──
+int ma_handle;
+
+// ── 第2步：OnInit() 中创建 ──
+ma_handle = iMA(_Symbol, PERIOD_CURRENT, 14, 0, MODE_EMA, PRICE_CLOSE);
+if(ma_handle == INVALID_HANDLE) return(INIT_FAILED);
+
+// ── 第3步：OnTick() / 信号函数中使用 ──
 double ma_val[];
 ArraySetAsSeries(ma_val, true);
-CopyBuffer(ma_handle, 0, 0, 3, ma_val);
-// ma_val[0] = 当前 bar, ma_val[1] = 前一 bar
+if(CopyBuffer(ma_handle, 0, 0, 3, ma_val) < 3) return SIGNAL_NONE;
+// ma_val[1] = 前一根已收盘 bar（用于信号判断）
 
-// === RSI ===
-int rsi_handle = iRSI(_Symbol, PERIOD_CURRENT, 14, PRICE_CLOSE);
+// ── OnDeinit() 中释放 ──
+if(ma_handle != INVALID_HANDLE) IndicatorRelease(ma_handle);
+```
+
+### RSI
+
+```mql5
+// 全局
+int rsi_handle;
+// OnInit
+rsi_handle = iRSI(_Symbol, PERIOD_CURRENT, 14, PRICE_CLOSE);
+// 使用
 double rsi_val[];
 ArraySetAsSeries(rsi_val, true);
-CopyBuffer(rsi_handle, 0, 0, 3, rsi_val);
+if(CopyBuffer(rsi_handle, 0, 0, 3, rsi_val) < 3) return SIGNAL_NONE;
+```
 
-// === MACD ===
-int macd_handle = iMACD(_Symbol, PERIOD_CURRENT, 12, 26, 9, PRICE_CLOSE);
+### MACD
+
+```mql5
+// 全局
+int macd_handle;
+// OnInit
+macd_handle = iMACD(_Symbol, PERIOD_CURRENT, 12, 26, 9, PRICE_CLOSE);
+// 使用
 double macd_main[], macd_signal[];
 ArraySetAsSeries(macd_main, true);
 ArraySetAsSeries(macd_signal, true);
-CopyBuffer(macd_handle, 0, 0, 3, macd_main);    // 主线
-CopyBuffer(macd_handle, 1, 0, 3, macd_signal);  // 信号线
+if(CopyBuffer(macd_handle, 0, 0, 3, macd_main) < 3) return SIGNAL_NONE;
+if(CopyBuffer(macd_handle, 1, 0, 3, macd_signal) < 3) return SIGNAL_NONE;
+```
 
-// === 布林带 ===
-int bb_handle = iBands(_Symbol, PERIOD_CURRENT, 20, 0, 2.0, PRICE_CLOSE);
-double bb_middle[], bb_upper[], bb_lower[];
-ArraySetAsSeries(bb_middle, true);
+### 布林带
+
+```mql5
+// 全局
+int bb_handle;
+// OnInit
+bb_handle = iBands(_Symbol, PERIOD_CURRENT, 20, 0, 2.0, PRICE_CLOSE);
+// 使用
+double bb_mid[], bb_upper[], bb_lower[];
+ArraySetAsSeries(bb_mid, true);
 ArraySetAsSeries(bb_upper, true);
 ArraySetAsSeries(bb_lower, true);
-CopyBuffer(bb_handle, 0, 0, 3, bb_middle);  // 中轨
-CopyBuffer(bb_handle, 1, 0, 3, bb_upper);   // 上轨
-CopyBuffer(bb_handle, 2, 0, 3, bb_lower);   // 下轨
+if(CopyBuffer(bb_handle, 0, 0, 3, bb_mid) < 3) return SIGNAL_NONE;
+if(CopyBuffer(bb_handle, 1, 0, 3, bb_upper) < 3) return SIGNAL_NONE;
+if(CopyBuffer(bb_handle, 2, 0, 3, bb_lower) < 3) return SIGNAL_NONE;
+```
 
-// === 随机指标 ===
-int stoch_handle = iStochastic(_Symbol, PERIOD_CURRENT, 14, 3, 3, MODE_SMA, STO_LOWHIGH);
-double stoch_main[], stoch_signal[];
-ArraySetAsSeries(stoch_main, true);
-ArraySetAsSeries(stoch_signal, true);
-CopyBuffer(stoch_handle, 0, 0, 3, stoch_main);
-CopyBuffer(stoch_handle, 1, 0, 3, stoch_signal);
+### 随机指标
 
-// === ATR（用于动态止损止盈）===
-int atr_handle = iATR(_Symbol, PERIOD_CURRENT, 14);
+```mql5
+// 全局
+int stoch_handle;
+// OnInit
+stoch_handle = iStochastic(_Symbol, PERIOD_CURRENT, 14, 3, 3, MODE_SMA, STO_LOWHIGH);
+// 使用
+double stoch_k[], stoch_d[];
+ArraySetAsSeries(stoch_k, true);
+ArraySetAsSeries(stoch_d, true);
+if(CopyBuffer(stoch_handle, 0, 0, 3, stoch_k) < 3) return SIGNAL_NONE;
+if(CopyBuffer(stoch_handle, 1, 0, 3, stoch_d) < 3) return SIGNAL_NONE;
+```
+
+### ATR
+
+```mql5
+// 全局
+int atr_handle;
+// OnInit
+atr_handle = iATR(_Symbol, PERIOD_CURRENT, 14);
+// 使用
 double atr_val[];
 ArraySetAsSeries(atr_val, true);
-CopyBuffer(atr_handle, 0, 0, 3, atr_val);
+if(CopyBuffer(atr_handle, 0, 0, 3, atr_val) < 3) return SIGNAL_NONE;
+```
 
-// === 一目均衡表 ===
-int ichi_handle = iIchimoku(_Symbol, PERIOD_CURRENT, 9, 26, 52);
+### 一目均衡表
+
+```mql5
+// 全局
+int ichi_handle;
+// OnInit
+ichi_handle = iIchimoku(_Symbol, PERIOD_CURRENT, 9, 26, 52);
+// 使用
 double tenkan[], kijun[], senkou_a[], senkou_b[], chikou[];
 ArraySetAsSeries(tenkan, true);
 ArraySetAsSeries(kijun, true);
 ArraySetAsSeries(senkou_a, true);
 ArraySetAsSeries(senkou_b, true);
 ArraySetAsSeries(chikou, true);
-CopyBuffer(ichi_handle, 0, 0, 3, tenkan);    // 转换线
-CopyBuffer(ichi_handle, 1, 0, 3, kijun);     // 基准线
-CopyBuffer(ichi_handle, 2, 0, 3, senkou_a);  // 先行跨度A
-CopyBuffer(ichi_handle, 3, 0, 3, senkou_b);  // 先行跨度B
-CopyBuffer(ichi_handle, 4, 0, 3, chikou);    // 延迟跨度
+if(CopyBuffer(ichi_handle, 0, 0, 3, tenkan) < 3) return SIGNAL_NONE;
+if(CopyBuffer(ichi_handle, 1, 0, 3, kijun) < 3) return SIGNAL_NONE;
+if(CopyBuffer(ichi_handle, 2, 0, 3, senkou_a) < 3) return SIGNAL_NONE;
+if(CopyBuffer(ichi_handle, 3, 0, 3, senkou_b) < 3) return SIGNAL_NONE;
+if(CopyBuffer(ichi_handle, 4, 0, 3, chikou) < 3) return SIGNAL_NONE;
+```
 
-// === ADX ===
-int adx_handle = iADX(_Symbol, PERIOD_CURRENT, 14);
+### ADX
+
+```mql5
+// 全局
+int adx_handle;
+// OnInit
+adx_handle = iADX(_Symbol, PERIOD_CURRENT, 14);
+// 使用
 double adx_val[], plus_di[], minus_di[];
 ArraySetAsSeries(adx_val, true);
 ArraySetAsSeries(plus_di, true);
 ArraySetAsSeries(minus_di, true);
-CopyBuffer(adx_handle, 0, 0, 3, adx_val);   // ADX
-CopyBuffer(adx_handle, 1, 0, 3, plus_di);   // +DI
-CopyBuffer(adx_handle, 2, 0, 3, minus_di);  // -DI
-
-// === CCI ===
-int cci_handle = iCCI(_Symbol, PERIOD_CURRENT, 14, PRICE_TYPICAL);
-double cci_val[];
-ArraySetAsSeries(cci_val, true);
-CopyBuffer(cci_handle, 0, 0, 3, cci_val);
-
-// === Williams %R ===
-int wpr_handle = iWPR(_Symbol, PERIOD_CURRENT, 14);
-double wpr_val[];
-ArraySetAsSeries(wpr_val, true);
-CopyBuffer(wpr_handle, 0, 0, 3, wpr_val);
+if(CopyBuffer(adx_handle, 0, 0, 3, adx_val) < 3) return SIGNAL_NONE;
+if(CopyBuffer(adx_handle, 1, 0, 3, plus_di) < 3) return SIGNAL_NONE;
+if(CopyBuffer(adx_handle, 2, 0, 3, minus_di) < 3) return SIGNAL_NONE;
 ```
 
-**最佳实践**：
-- 句柄应**在 OnInit() 中创建**，不要在 OnTick() 中反复创建
-- 在 OnDeinit() 中用 `IndicatorRelease(handle)` 释放句柄
-- 始终调用 `ArraySetAsSeries(arr, true)` 使 index 0 = 最新 bar
-- 检查 `CopyBuffer` 返回值，< 0 表示失败
+### CCI / Williams %R
+
+```mql5
+// CCI - 全局
+int cci_handle;
+// OnInit
+cci_handle = iCCI(_Symbol, PERIOD_CURRENT, 14, PRICE_TYPICAL);
+// 使用
+double cci_val[];
+ArraySetAsSeries(cci_val, true);
+if(CopyBuffer(cci_handle, 0, 0, 3, cci_val) < 3) return SIGNAL_NONE;
+
+// Williams %R - 全局
+int wpr_handle;
+// OnInit
+wpr_handle = iWPR(_Symbol, PERIOD_CURRENT, 14);
+// 使用
+double wpr_val[];
+ArraySetAsSeries(wpr_val, true);
+if(CopyBuffer(wpr_handle, 0, 0, 3, wpr_val) < 3) return SIGNAL_NONE;
+```
 
 ---
 
-## 开平仓操作
+## 4. 开平仓操作
 
 ```mql5
-// === 获取当前价格 ===
-double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
 double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+int digits   = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
 
-// === 买入 ===
-double sl = NormalizeDouble(ask - StopLossPts * point, digits);
-double tp = NormalizeDouble(ask + TakeProfitPts * point, digits);
-trade.Buy(LotSize, _Symbol, ask, sl, tp, "Buy signal");
+// === 买入（含错误处理）===
+double sl = (StopLossPts > 0) ? NormalizeDouble(ask - StopLossPts * point, digits) : 0;
+double tp = (TakeProfitPts > 0) ? NormalizeDouble(ask + TakeProfitPts * point, digits) : 0;
+if(!trade.Buy(LotSize, _Symbol, ask, sl, tp, "Buy signal"))
+   LogError("Buy", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
 
-// === 卖出 ===
-double sl_sell = NormalizeDouble(bid + StopLossPts * point, digits);
-double tp_sell = NormalizeDouble(bid - TakeProfitPts * point, digits);
-trade.Sell(LotSize, _Symbol, bid, sl_sell, tp_sell, "Sell signal");
+// === 卖出（含错误处理）===
+double sl_s = (StopLossPts > 0) ? NormalizeDouble(bid + StopLossPts * point, digits) : 0;
+double tp_s = (TakeProfitPts > 0) ? NormalizeDouble(bid - TakeProfitPts * point, digits) : 0;
+if(!trade.Sell(LotSize, _Symbol, bid, sl_s, tp_s, "Sell signal"))
+   LogError("Sell", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
 
-// === 平仓（按 ticket）===
-trade.PositionClose(ticket);
-
-// === 平掉当前品种所有仓位 ===
+// === 平仓指定方向（倒序遍历）===
 for(int i = PositionsTotal() - 1; i >= 0; i--)
 {
    ulong ticket = PositionGetTicket(i);
    if(ticket > 0 && PositionGetString(POSITION_SYMBOL) == _Symbol
       && PositionGetInteger(POSITION_MAGIC) == MagicNumber)
    {
-      trade.PositionClose(ticket);
+      if(!trade.PositionClose(ticket))
+         LogError("Close", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
    }
 }
 ```
@@ -227,7 +561,66 @@ for(int i = PositionsTotal() - 1; i >= 0; i--)
 
 ---
 
-## 持仓检查
+## 5. 挂单操作
+
+```mql5
+double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+int digits   = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+
+// === Buy Stop（突破买入）===
+double entry_bs = NormalizeDouble(ask + 200 * point, digits);
+double sl_bs    = NormalizeDouble(entry_bs - StopLossPts * point, digits);
+double tp_bs    = NormalizeDouble(entry_bs + TakeProfitPts * point, digits);
+datetime expiry = TimeCurrent() + 24 * 3600; // 24小时后过期
+if(!trade.BuyStop(LotSize, entry_bs, _Symbol, sl_bs, tp_bs, ORDER_TIME_SPECIFIED, expiry, "BuyStop"))
+   LogError("BuyStop", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
+
+// === Sell Stop（突破卖出）===
+double entry_ss = NormalizeDouble(bid - 200 * point, digits);
+double sl_ss    = NormalizeDouble(entry_ss + StopLossPts * point, digits);
+double tp_ss    = NormalizeDouble(entry_ss - TakeProfitPts * point, digits);
+if(!trade.SellStop(LotSize, entry_ss, _Symbol, sl_ss, tp_ss, ORDER_TIME_SPECIFIED, expiry, "SellStop"))
+   LogError("SellStop", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
+
+// === Buy Limit（回调买入）===
+double entry_bl = NormalizeDouble(ask - 200 * point, digits);
+double sl_bl    = NormalizeDouble(entry_bl - StopLossPts * point, digits);
+double tp_bl    = NormalizeDouble(entry_bl + TakeProfitPts * point, digits);
+if(!trade.BuyLimit(LotSize, entry_bl, _Symbol, sl_bl, tp_bl, ORDER_TIME_SPECIFIED, expiry, "BuyLimit"))
+   LogError("BuyLimit", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
+
+// === Sell Limit（回调卖出）===
+double entry_sl = NormalizeDouble(bid + 200 * point, digits);
+double sl_sl2   = NormalizeDouble(entry_sl + StopLossPts * point, digits);
+double tp_sl2   = NormalizeDouble(entry_sl - TakeProfitPts * point, digits);
+if(!trade.SellLimit(LotSize, entry_sl, _Symbol, sl_sl2, tp_sl2, ORDER_TIME_SPECIFIED, expiry, "SellLimit"))
+   LogError("SellLimit", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription());
+
+// === 删除所有挂单 ===
+for(int i = OrdersTotal() - 1; i >= 0; i--)
+{
+   ulong ticket = OrderGetTicket(i);
+   if(ticket > 0
+      && OrderGetString(ORDER_SYMBOL) == _Symbol
+      && OrderGetInteger(ORDER_MAGIC) == MagicNumber)
+   {
+      trade.OrderDelete(ticket);
+   }
+}
+```
+
+**要点**：
+- 挂单使用 `OrdersTotal()` / `OrderGetTicket()` 遍历，不是 `PositionsTotal()`
+- `ORDER_TIME_GTC` = 永不过期；`ORDER_TIME_SPECIFIED` = 指定过期时间
+- 挂单价格必须满足最小距离要求（SYMBOL_TRADE_STOPS_LEVEL）
+
+---
+
+## 6. 持仓检查
+
+已包含在完整模板中。核心函数：
 
 ```mql5
 // 检查是否有本 EA 的持仓
@@ -259,11 +652,29 @@ int CountPositions(ENUM_POSITION_TYPE type)
    }
    return count;
 }
+
+// 平仓指定方向（带日志）
+void ClosePositions(ENUM_POSITION_TYPE type)
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0
+         && PositionGetString(POSITION_SYMBOL) == _Symbol
+         && PositionGetInteger(POSITION_MAGIC) == MagicNumber
+         && PositionGetInteger(POSITION_TYPE) == type)
+      {
+         if(!trade.PositionClose(ticket))
+            LogError("PositionClose", (int)trade.ResultRetcode(),
+                     trade.ResultRetcodeDescription());
+      }
+   }
+}
 ```
 
 ---
 
-## 价格与点差工具
+## 7. 价格与止损工具
 
 ```mql5
 double ask    = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -275,22 +686,68 @@ double spread = (ask - bid) / point;
 // 点数转价格距离
 double PtsToPrice(int pts) { return pts * SymbolInfoDouble(_Symbol, SYMBOL_POINT); }
 
-// ATR 动态止损（推荐）
-double atr_sl = NormalizeDouble(atr_val[1] * 1.5, digits);  // 1.5倍ATR
-double atr_tp = NormalizeDouble(atr_val[1] * 2.0, digits);  // 2.0倍ATR
+// === 校验止损距离是否满足经纪商最小要求 ===
+double EnforceMinStopDist(double dist)
+{
+   int stops_level = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double min_dist = stops_level * SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   if(dist > 0 && dist < min_dist) return min_dist;
+   return dist;
+}
+
+// === ATR 动态止损（推荐）===
+// atr_val[1] = 前一根已收盘 bar 的 ATR
+double sl_dist = EnforceMinStopDist(atr_val[1] * 1.5);
+double tp_dist = EnforceMinStopDist(atr_val[1] * 2.0);
 
 // 买入的 SL/TP
-double buy_sl = NormalizeDouble(ask - atr_sl, digits);
-double buy_tp = NormalizeDouble(ask + atr_tp, digits);
+double buy_sl = (sl_dist > 0) ? NormalizeDouble(ask - sl_dist, digits) : 0;
+double buy_tp = (tp_dist > 0) ? NormalizeDouble(ask + tp_dist, digits) : 0;
+
+// 卖出的 SL/TP
+double sell_sl = (sl_dist > 0) ? NormalizeDouble(bid + sl_dist, digits) : 0;
+double sell_tp = (tp_dist > 0) ? NormalizeDouble(bid - tp_dist, digits) : 0;
 ```
 
 ---
 
-## 时间过滤
+## 8. 资金管理
 
 ```mql5
-input int StartHour = 8;   // 开始交易时间（服务器时间）
-input int EndHour   = 20;  // 结束交易时间
+input double RiskPercent = 1.0;  // 每笔风险比例 %
+
+double CalculateLotSize(double slPoints)
+{
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskAmount = balance * RiskPercent / 100.0;
+
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double point     = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+
+   if(tickValue <= 0 || slPoints <= 0) return 0.01;
+
+   double lotSize = riskAmount / (slPoints * point / tickSize * tickValue);
+
+   // 限制在合理范围内
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+
+   lotSize = MathMax(minLot, MathMin(maxLot, lotSize));
+   lotSize = MathFloor(lotSize / lotStep) * lotStep;
+
+   return NormalizeDouble(lotSize, 2);
+}
+```
+
+---
+
+## 9. 时间与时段过滤
+
+```mql5
+input int StartHour = 8;
+input int EndHour   = 20;
 
 bool IsTradingTime()
 {
@@ -299,14 +756,33 @@ bool IsTradingTime()
    return (dt.hour >= StartHour && dt.hour < EndHour);
 }
 
-// 避开高影响新闻时段（周五收盘前等）
+// === 交易时段过滤 ===
+input bool TradeLondonSession  = true;
+input bool TradeNewYorkSession = true;
+input bool TradeAsianSession   = false;
+input int  ServerGMToffset     = 2;
+
+bool IsInSession()
+{
+   MqlDateTime dt;
+   TimeCurrent(dt);
+   int hourGMT = (dt.hour - ServerGMToffset + 24) % 24;
+
+   if(dt.day_of_week == 0 || dt.day_of_week == 6) return false;
+   if(dt.day_of_week == 5 && hourGMT >= 21) return false;
+
+   if(TradeLondonSession && hourGMT >= 8 && hourGMT < 17) return true;
+   if(TradeNewYorkSession && hourGMT >= 13 && hourGMT < 22) return true;
+   if(TradeAsianSession && hourGMT >= 0 && hourGMT < 9) return true;
+
+   return false;
+}
+
 bool IsHighRiskTime()
 {
    MqlDateTime dt;
    TimeCurrent(dt);
-   // 周五 18:00 后不开新仓
    if(dt.day_of_week == 5 && dt.hour >= 18) return true;
-   // 周一 02:00 前不开新仓
    if(dt.day_of_week == 1 && dt.hour < 2) return true;
    return false;
 }
@@ -314,74 +790,11 @@ bool IsHighRiskTime()
 
 ---
 
-## 资金管理
+## 10. 追踪止损
 
 ```mql5
-// 固定比例资金管理（推荐用于回测）
-input double RiskPercent = 1.0;  // 每笔风险比例 %
-
-double CalculateLotSize(double slPoints)
-{
-   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
-   double riskAmount = balance * RiskPercent / 100.0;
-   
-   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   double point     = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-   
-   if(tickValue <= 0 || slPoints <= 0) return 0.01;
-   
-   double lotSize = riskAmount / (slPoints * point / tickSize * tickValue);
-   
-   // 限制在合理范围内
-   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   
-   lotSize = MathMax(minLot, MathMin(maxLot, lotSize));
-   lotSize = MathFloor(lotSize / lotStep) * lotStep;
-   
-   return NormalizeDouble(lotSize, 2);
-}
-```
-
----
-
-## 常见编译错误与解决
-
-| 错误信息 | 原因 | 解决方法 |
-|---------|------|---------|
-| `'xxx' - undeclared identifier` | 变量/函数未声明 | 检查拼写，确认 #include 正确 |
-| `'(' - unexpected token` | 语法错误，通常是上一行缺分号 | 检查上一行末尾 |
-| `implicit conversion from 'number' to 'string'` | 类型不匹配 | 使用 `IntegerToString()` 或 `DoubleToString()` |
-| `'OrderSend' - wrong parameters count` | 参数数量错误 | 使用 CTrade 类代替直接调 OrderSend |
-| `array out of range` | 数组越界（运行时） | 检查 CopyBuffer 返回值，确保数组有足够元素 |
-| `'Trade.mqh' - file not found` | include 路径错误 | 使用 `#include <Trade\Trade.mqh>`（反斜杠） |
-| `cannot convert 0 to enum` | 枚举类型不匹配 | 使用正确的枚举值如 `POSITION_TYPE_BUY` |
-
----
-
-## 编码规范
-
-1. **始终用 `#include <Trade\Trade.mqh>`**，不要手动调用 OrderSend
-2. **用 `_Symbol` 代替硬编码品种名**，确保回测时自动适配
-3. **用 `PERIOD_CURRENT` 代替硬编码周期**
-4. **所有价格计算都用 `NormalizeDouble()`**
-5. **指标句柄在 OnInit 创建，OnDeinit 释放**
-6. **检查 CopyBuffer 返回值**，返回 < 0 时跳过信号判断
-7. **用 MagicNumber 区分仓位**，避免干扰其他 EA 的订单
-8. **倒序遍历持仓列表**进行平仓操作
-9. **避免未来函数** — 通过 `[1]`（前一 bar 已收盘数据）判断信号，不用 `[0]`（当前未收盘 bar）
-
----
-
-## 追踪止损 (Trailing Stop)
-
-追踪止损根据价格有利变动自动调整止损位，锁定浮动盈利。
-
-```mql5
-input int    TrailingStopPts  = 300;    // 追踪止损点数
-input int    TrailingStepPts  = 50;     // 追踪步进点数（至少移动这么多才调整）
+input int TrailingStopPts = 300;
+input int TrailingStepPts = 50;
 
 void ManageTrailingStop()
 {
@@ -403,251 +816,83 @@ void ManageTrailingStop()
       {
          double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
          double newSl = NormalizeDouble(bid - TrailingStopPts * point, digits);
-
-         // 盈利超过追踪距离才开始追踪
          if(bid - openPrice > TrailingStopPts * point)
          {
             if(sl == 0 || newSl - sl > TrailingStepPts * point)
-            {
                trade.PositionModify(ticket, newSl, tp);
-            }
          }
       }
       else if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
       {
          double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
          double newSl = NormalizeDouble(ask + TrailingStopPts * point, digits);
-
-         // 盈利超过追踪距离才开始追踪
          if(openPrice - ask > TrailingStopPts * point)
          {
             if(sl == 0 || sl - newSl > TrailingStepPts * point)
-            {
                trade.PositionModify(ticket, newSl, tp);
-            }
          }
       }
    }
 }
 ```
 
-**使用方式**：在 `OnTick()` 中每个 tick 调用（不需要等新 bar）：
+**使用**：在 `OnTick()` 中新 bar 过滤**之前**调用（每个 tick 都检查）：
 
 ```mql5
 void OnTick()
 {
-   ManageTrailingStop();  // 每个 tick 检查追踪止损
+   ManageTrailingStop();  // 每个 tick
 
    datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
    if(currentBarTime == lastBarTime) return;
    lastBarTime = currentBarTime;
-
    // ... 策略逻辑 ...
 }
 ```
 
 ---
 
-## 多时间框架确认 (Multi-Timeframe Confirmation)
-
-高时间框架判断趋势方向，低时间框架寻找入场信号。
+## 11. 多时间框架确认
 
 ```mql5
-input ENUM_TIMEFRAMES HTFPeriod = PERIOD_H4;   // 高时间框架（趋势判断）
-input ENUM_TIMEFRAMES LTFPeriod = PERIOD_H1;   // 低时间框架（入场信号）
+input ENUM_TIMEFRAMES HTFPeriod = PERIOD_H4;
+input ENUM_TIMEFRAMES LTFPeriod = PERIOD_H1;
 
-int htf_ma_handle;
-int ltf_ma_handle;
-int htf_atr_handle;
+int htf_ma_handle, ltf_ma_handle, htf_atr_handle;
 
-int OnInit()
-{
-   // 高时间框架指标：判断趋势
-   htf_ma_handle = iMA(_Symbol, HTFPeriod, 50, 0, MODE_EMA, PRICE_CLOSE);
-   // 低时间框架指标：找入场
-   ltf_ma_handle = iMA(_Symbol, LTFPeriod, 20, 0, MODE_EMA, PRICE_CLOSE);
-   // ATR 用于止损
-   htf_atr_handle = iATR(_Symbol, HTFPeriod, 14);
+// OnInit
+htf_ma_handle  = iMA(_Symbol, HTFPeriod, 50, 0, MODE_EMA, PRICE_CLOSE);
+ltf_ma_handle  = iMA(_Symbol, LTFPeriod, 20, 0, MODE_EMA, PRICE_CLOSE);
+htf_atr_handle = iATR(_Symbol, HTFPeriod, 14);
 
-   if(htf_ma_handle == INVALID_HANDLE || ltf_ma_handle == INVALID_HANDLE || htf_atr_handle == INVALID_HANDLE)
-      return(INIT_FAILED);
-
-   return(INIT_SUCCEEDED);
-}
-
-void OnDeinit(const int reason)
-{
-   if(htf_ma_handle != INVALID_HANDLE) IndicatorRelease(htf_ma_handle);
-   if(ltf_ma_handle != INVALID_HANDLE) IndicatorRelease(ltf_ma_handle);
-   if(htf_atr_handle != INVALID_HANDLE) IndicatorRelease(htf_atr_handle);
-}
-
-// 获取高时间框架趋势方向: 1=上升, -1=下降, 0=震荡
+// 获取高时间框架趋势: 1=上升, -1=下降, 0=震荡
 int GetHTFTrend()
 {
    double htf_ma[];
    ArraySetAsSeries(htf_ma, true);
    if(CopyBuffer(htf_ma_handle, 0, 0, 3, htf_ma) < 3) return 0;
-
-   // 均线上升 = 上升趋势
    if(htf_ma[1] > htf_ma[2]) return 1;
-   // 均线下降 = 下降趋势
    if(htf_ma[1] < htf_ma[2]) return -1;
    return 0;
-}
-
-void OnTick()
-{
-   datetime currentBarTime = iTime(_Symbol, LTFPeriod, 0);
-   if(currentBarTime == lastBarTime) return;
-   lastBarTime = currentBarTime;
-
-   if(HasOpenPosition()) return;
-
-   int trend = GetHTFTrend();
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
-
-   // 低时间框架入场条件（示例：价格上穿/下穿均线）
-   double ltf_ma[];
-   ArraySetAsSeries(ltf_ma, true);
-   if(CopyBuffer(ltf_ma_handle, 0, 0, 3, ltf_ma) < 3) return;
-
-   double atr_val[];
-   ArraySetAsSeries(atr_val, true);
-   if(CopyBuffer(htf_atr_handle, 0, 0, 2, atr_val) < 2) return;
-
-   double sl_distance = atr_val[1] * 1.5;
-
-   // 高时间框架上升趋势 + 低时间框架均线上升 → 买入
-   if(trend == 1 && ask > ltf_ma[1] && ltf_ma[2] > ltf_ma[1])
-   {
-      double sl = NormalizeDouble(ask - sl_distance, digits);
-      double tp = NormalizeDouble(ask + sl_distance * 2.0, digits);
-      trade.Buy(LotSize, _Symbol, ask, sl, tp, "MTF Buy");
-   }
-   // 高时间框架下降趋势 + 低时间框架均线下降 → 卖出
-   else if(trend == -1 && bid < ltf_ma[1] && ltf_ma[2] < ltf_ma[1])
-   {
-      double sl = NormalizeDouble(bid + sl_distance, digits);
-      double tp = NormalizeDouble(bid - sl_distance * 2.0, digits);
-      trade.Sell(LotSize, _Symbol, bid, sl, tp, "MTF Sell");
-   }
 }
 ```
 
 **要点**：
-- 高时间框架只判断方向，不做精确入场
-- 低时间框架负责精确的入场/出场时机
-- 止损基于高时间框架 ATR，避免被低时间框架噪音扫掉
+- 高时间框架只判断方向，低时间框架精确入场
+- 止损基于高时间框架 ATR，避免被噪音扫掉
+- 注意 `iTime` 应使用 LTFPeriod 判断新 bar
 
 ---
 
-## 交易时段过滤 (Session Filter)
+## 12. 自定义指标增量计算
 
-只在全球主要交易时段开仓，避开低流动性时段。
+当策略需要 MT5 内置函数无法直接计算的指标时（如 KAMA、Donchian），使用增量模式。
 
 ```mql5
-// === 交易时段过滤 ===
-// 服务器时间通常为 GMT+2 或 GMT+3
-
-// 伦敦时段: 08:00 - 17:00 (GMT)
-// 纽约时段: 13:00 - 22:00 (GMT)
-// 亚洲时段: 00:00 - 09:00 (GMT)
-// 伦敦-纽约重叠: 13:00 - 17:00 (GMT) → 流动性最高
-
-input bool   TradeLondonSession  = true;   // 交易伦敦时段
-input bool   TradeNewYorkSession = true;   // 交易纽约时段
-input bool   TradeAsianSession   = false;  // 交易亚洲时段
-input int    ServerGMToffset = 2;          // 服务器时间与 GMT 的偏移
-
-bool IsInSession()
-{
-   MqlDateTime dt;
-   TimeCurrent(dt);
-   int hourGMT = (dt.hour - ServerGMToffset + 24) % 24;
-
-   // 周末不交易
-   if(dt.day_of_week == 0 || dt.day_of_week == 6) return false;
-   // 周五收盘前一小时停止开仓
-   if(dt.day_of_week == 5 && hourGMT >= 21) return false;
-
-   if(TradeLondonSession && hourGMT >= 8 && hourGMT < 17) return true;
-   if(TradeNewYorkSession && hourGMT >= 13 && hourGMT < 22) return true;
-   if(TradeAsianSession && hourGMT >= 0 && hourGMT < 9) return true;
-
-   return false;
-}
-
-// 使用示例
-void OnTick()
-{
-   if(!IsInSession())
-   {
-      // 非交易时段：可以管理持仓（追踪止损等），但不开新仓
-      ManageTrailingStop();
-      return;
-   }
-
-   datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
-   if(currentBarTime == lastBarTime) return;
-   lastBarTime = currentBarTime;
-
-   // ... 正常策略入场逻辑 ...
-}
-```
-
-**时段选择建议**：
-- 伦敦-纽约重叠（13:00-17:00 GMT）是外汇市场流动性最高、波动最大的时段
-- 适合突破策略和动量策略
-- 亚洲时段流动性较低，适合区间交易和反转策略
-- 趋势策略建议只用伦敦+纽约时段，避开亚洲时段
-
----
-
-## 回测性能准则 (Backtest Performance)
-
-MQL5 回测器对每个 tick 执行 EA 代码。H1 周期 2 年数据约 12,000 根 K 线，如果每根都做 O(N²) 计算，回测会超时。
-
-### 禁止事项
-
-- **禁止在 OnTick() 中做 O(N²) 级历史遍历**
-- **禁止每根 K 线都从头计算整个指标序列**
-- **禁止在信号判断逻辑中嵌套超过 2 层循环**
-- 所有内置指标（iMA/iRSI/iMACD 等）已由 MT5 内部优化，直接 CopyBuffer 即可
-
-### 性能基准
-
-| 回测耗时 | 判断 |
-|----------|------|
-| < 60 秒 | 正常 |
-| 60–120 秒 | 可能存在低效代码，检查循环 |
-| 120–300 秒 | 严重性能问题，需优化 |
-| > 300 秒 | 大概率超时，必须重写计算逻辑 |
-
-### 关键原则
-
-1. **只在新 K 线开盘时计算信号**（`lastBarTime` 过滤）
-2. **自定义指标必须增量计算**（见下一节）
-3. **需要历史数据的操作在 OnInit 或首次调用时一次性完成预热**
-4. **CopyBuffer 只取最近几根 bar 的数据**，不要取整段历史
-
----
-
-## 自定义指标增量计算 (Incremental Indicator)
-
-当策略使用 MT5 内置指标无法直接计算的指标（如 KAMA、VIDYA、Donchian Channel）时，必须使用增量计算模式。
-
-### 增量计算模板
-
-```mql5
-// === 自定义指标增量计算模式 ===
-
-// 全局状态
-double g_indicator_prev;    // 前一根 bar 的指标值
-double g_indicator_prev2;   // 前两根 bar 的指标值
-bool   g_indicator_ready;   // 是否已完成预热
+// === 全局状态 ===
+double g_indicator_prev;
+double g_indicator_prev2;
+bool   g_indicator_ready;
 
 int OnInit()
 {
@@ -657,22 +902,19 @@ int OnInit()
    return(INIT_SUCCEEDED);
 }
 
-// 预热：OnInit 后首次调用时，一次性遍历历史完成初始化
+// 预热：首次调用时一次性遍历历史
 void WarmupIndicator()
 {
    double close[];
-   ArraySetAsSeries(close, true);
    int bars_needed = ParamPeriod + 100;
    if(CopyClose(_Symbol, PERIOD_CURRENT, 0, bars_needed, close) < bars_needed)
       return;
 
-   ArraySetAsSeries(close, false);
+   // CopyClose 默认返回按时间正序排列（[0]=最旧）
+   // 不需要 ArraySetAsSeries，直接正序遍历
    double value = close[0];
-
    for(int i = 1; i < bars_needed; i++)
    {
-      // --- 替换为你的递推公式 ---
-      // 示例：EMA 类递推 value = value + alpha * (close[i] - value)
       double alpha = 2.0 / (ParamPeriod + 1);
       value = value + alpha * (close[i] - value);
    }
@@ -685,204 +927,164 @@ void WarmupIndicator()
 // 增量计算：每根新 bar 只算一步
 double CalcIncremental()
 {
-   // 只获取最近几根 K 线的数据
    double close[];
    ArraySetAsSeries(close, true);
-   if(CopyClose(_Symbol, PERIOD_CURRENT, 0, ParamPeriod + 2, close) < ParamPeriod + 2)
-      return 0;
+   if(CopyClose(_Symbol, PERIOD_CURRENT, 0, 3, close) < 3) return 0;
 
-   // --- 替换为你的增量公式 ---
-   // 示例：EMA 类增量
+   // close[1] = 前一根已收盘 bar
    double alpha = 2.0 / (ParamPeriod + 1);
    double value = g_indicator_prev + alpha * (close[1] - g_indicator_prev);
-
    return value;
 }
 
 void OnTick()
 {
-   // 只在新 bar 处理信号
    datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
    if(currentBarTime == lastBarTime) return;
    lastBarTime = currentBarTime;
 
-   // 首次调用时预热
    if(!g_indicator_ready)
    {
       WarmupIndicator();
       if(!g_indicator_ready) return;
    }
 
-   // 增量计算
    double value = CalcIncremental();
    if(value == 0) return;
 
    // ... 使用 value 和 g_indicator_prev 判断信号 ...
 
-   // 更新历史
    g_indicator_prev2 = g_indicator_prev;
    g_indicator_prev = value;
 }
 ```
 
-### KAMA 自适应均线增量计算示例
-
-```mql5
-input int KamaPeriod = 10;
-input int FastPeriod = 2;
-input int SlowPeriod = 30;
-
-double g_kama_prev;
-bool   g_kama_ready;
-
-void WarmupKama()
-{
-   double close[];
-   ArraySetAsSeries(close, true);
-   int bars_needed = KamaPeriod + 100;
-   if(CopyClose(_Symbol, PERIOD_CURRENT, 0, bars_needed, close) < bars_needed)
-      return;
-
-   ArraySetAsSeries(close, false);
-   double kama = close[0];
-   double fast_sc = 2.0 / (FastPeriod + 1);
-   double slow_sc = 2.0 / (SlowPeriod + 1);
-
-   for(int i = 1; i < bars_needed; i++)
-   {
-      double direction = MathAbs(close[i] - close[MathMax(0, i - KamaPeriod)]);
-      double volatility = 0;
-      for(int j = 0; j < KamaPeriod && i - j - 1 >= 0; j++)
-         volatility += MathAbs(close[i - j] - close[i - j - 1]);
-      double er = (volatility > 0) ? direction / volatility : 0;
-      double sc = MathPow(er * (fast_sc - slow_sc) + slow_sc, 2);
-      kama = kama + sc * (close[i] - kama);
-   }
-
-   g_kama_prev = kama;
-   g_kama_ready = true;
-}
-
-double CalcKamaIncremental()
-{
-   double close[];
-   ArraySetAsSeries(close, true);
-   if(CopyClose(_Symbol, PERIOD_CURRENT, 0, KamaPeriod + 2, close) < KamaPeriod + 2)
-      return 0;
-
-   double direction = MathAbs(close[1] - close[KamaPeriod + 1]);
-   double volatility = 0;
-   for(int i = 1; i <= KamaPeriod; i++)
-      volatility += MathAbs(close[i] - close[i + 1]);
-
-   double er = (volatility > 0) ? direction / volatility : 0;
-   double fast_sc = 2.0 / (FastPeriod + 1);
-   double slow_sc = 2.0 / (SlowPeriod + 1);
-   double sc = MathPow(er * (fast_sc - slow_sc) + slow_sc, 2);
-   double kama = g_kama_prev + sc * (close[1] - g_kama_prev);
-
-   return kama;
-}
-```
-
 **要点**：
 - 预热只在首次调用时执行一次（O(N) 遍历）
-- 之后每根新 bar 只做 O(1) 或 O(K)（K=参数周期）计算
-- 绝不能在 OnTick 中每次都从头遍历历史数据
+- 之后每根新 bar 只做 O(1) 计算
+- WarmupIndicator 中不使用 ArraySetAsSeries，直接正序遍历 CopyClose 的默认输出
 
 ---
 
-## 零笔交易排查清单 (Zero-Trade Troubleshooting)
+## 13. 回测性能准则
+
+### 禁止事项
+
+- **禁止在 OnTick() 中做 O(N²) 级历史遍历**
+- **禁止每根 K 线都从头计算整个指标序列**
+- **禁止在信号判断逻辑中嵌套超过 2 层循环**
+- 所有内置指标已由 MT5 内部优化，直接 CopyBuffer 即可
+
+### 性能基准
+
+| 回测耗时 | 判断 |
+|----------|------|
+| < 60 秒 | 正常 |
+| 60–120 秒 | 可能存在低效代码 |
+| 120–300 秒 | 严重性能问题 |
+| > 300 秒 | 大概率超时 |
+
+### 关键原则
+
+1. **只在新 K 线开盘时计算信号**（`lastBarTime` 过滤）
+2. **自定义指标必须增量计算**（见上一节）
+3. **CopyBuffer 只取最近几根 bar 的数据**，不要取整段历史
+4. **追踪止损是唯一需要每 tick 执行的操作**
+
+---
+
+## 14. 零笔交易排查清单
 
 回测报告显示 `total_trades: 0` 时，按以下清单逐一排查：
 
-### 1. 入场条件过严或矛盾
+### 1. 入场条件过严
 
 ```mql5
-// 问题：同时要求多个强过滤条件
+// 问题：4 个条件同时满足概率极低
 if(macd_cross && adx > 25 && plus_di > minus_di && rsi < 30)
-// 4 个条件同时满足的概率极低
 
-// 修复：减少同时生效的过滤条件
+// 修复：减少并发条件
 if(macd_cross && (adx > 20 || rsi < 40))
 ```
 
 ### 2. return 提前退出
 
 ```mql5
-// 问题：在信号判断前 return
-void OnTick() {
-   datetime currentBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
-   if(currentBarTime == lastBarTime) return;
-   lastBarTime = currentBarTime;
+// 问题：时间过滤设错导致永不交易
+if(!IsTradingTime()) return;  // 检查过滤范围
 
-   // 错误：在获取指标值之前就 return 了
-   if(!IsTradingTime()) return;  // 如果时间段设错，永远不交易
-   if(HasOpenPosition()) return;
-
-   // ... 信号逻辑永远不会执行到 ...
-}
+// 修复：调试时先关闭过滤
+input bool EnableTimeFilter = false;
 ```
 
 ### 3. ATR 为 0 导致止损无效
 
 ```mql5
-// 问题：ATR 值为 0 时止损距离为 0，MT5 拒绝下单
-double atr_val[];
-CopyBuffer(atr_handle, 0, 0, 2, atr_val);
-double sl_distance = atr_val[1] * 1.5;  // atr_val[1] 可能为 0
-
+// 问题：ATR=0 时止损距离为 0，MT5 拒单
 // 修复：增加保护
-if(atr_val[1] <= 0) return;  // 跳过无效 ATR
-double sl_distance = MathMax(atr_val[1] * 1.5, 100 * point);  // 最小止损距离
+if(atr_val[1] <= 0) return;
+double sl_dist = MathMax(atr_val[1] * 1.5, 100 * point);
 ```
 
 ### 4. HasOpenPosition() 阻塞
 
 ```mql5
-// 问题：持仓后永远不会平仓（无平仓逻辑），导致后续信号全部被跳过
-void OnTick() {
-   // ...
-   if(HasOpenPosition()) return;  // 有持仓就跳过一切
-   // 但如果没有平仓逻辑，持仓永远不会释放
-}
-
-// 修复：确保有完整的平仓逻辑
-void OnTick() {
-   // ...
-   CheckExitConditions();  // 先检查出场
-   if(HasOpenPosition()) return;  // 再检查是否有持仓
-   CheckEntryConditions();  // 最后才入场
-}
+// 问题：有持仓但无平仓逻辑
+// 修复：确保先检查出场再检查入场
+CheckExitConditions();      // 先出场
+if(HasOpenPosition()) return;
+CheckEntryConditions();     // 再入场
 ```
 
 ### 5. 指标值获取失败
 
 ```mql5
-// 问题：CopyBuffer 返回 -1 但没检查
-double ma[];
-CopyBuffer(ma_handle, 0, 0, 3, ma);
-if(ma[1] > ma[2]) { ... }  // 数组可能为空，导致 array out of range
-
-// 修复：始终检查返回值
-if(CopyBuffer(ma_handle, 0, 0, 3, ma) < 3) return;
+// 修复：始终检查 CopyBuffer 返回值
+if(CopyBuffer(ma_handle, 0, 0, 3, ma) < 3) return SIGNAL_NONE;
 ```
 
-### 6. 时间过滤范围过窄
+### 6. SL/TP 不满足最小距离
 
 ```mql5
-// 问题：回测时段与过滤时段不匹配
-// 回测时间段设为某些时段但过滤逻辑全部排除
-if(TradeLondonSession && hourGMT >= 8 && hourGMT < 17) return true;
-// 如果所有 Session 开关都关了，永远不会交易
-
-// 修复：调试时先关闭时间过滤
-input bool EnableTimeFilter = false;  // 回测时设为 false
+// 问题：止损距离小于 SYMBOL_TRADE_STOPS_LEVEL
+// 修复：使用 EnforceMinStopDist() 函数校验
 ```
 
 ### 快速诊断步骤
 
-1. 在 `OnTick()` 入口加 `Print("Tick processed, bar=", currentBarTime);` 确认 OnTick 被调用
-2. 在入场条件判断后加 `Print("Signal detected: buy/sell");` 确认信号触发
-3. 在下单前加 `Print("SL=", sl, " TP=", tp, " Lot=", lot);` 确认参数有效
-4. 检查 MT5 日志（Journal 标签）中的 `failed` 或 `invalid stops` 错误
+1. 在 `OnTick()` 入口加 `Print("Tick, bar=", currentBarTime);`
+2. 在信号判断后加 `Print("Signal: ", entrySig);`
+3. 在下单前加 `LogTrade("ATTEMPT", price, sl, tp, lot);`
+4. 检查 MT5 日志中的 `failed` 或 `invalid stops`
+
+---
+
+## 15. 常见编译错误与解决
+
+| 错误信息 | 原因 | 解决方法 |
+|---------|------|---------||
+| `'xxx' - undeclared identifier` | 变量/函数未声明 | 检查拼写，确认 #include 正确 |
+| `'(' - unexpected token` | 上一行缺分号 | 检查上一行末尾 |
+| `implicit conversion from 'number' to 'string'` | 类型不匹配 | 用 `IntegerToString()` / `DoubleToString()` |
+| `'OrderSend' - wrong parameters count` | 参数数量错误 | 使用 CTrade 类 |
+| `array out of range` | 数组越界（运行时） | 检查 CopyBuffer 返回值 |
+| `'Trade.mqh' - file not found` | include 路径错误 | 用 `#include <Trade\Trade.mqh>`（反斜杠） |
+| `cannot convert 0 to enum` | 枚举类型不匹配 | 用正确枚举值如 `POSITION_TYPE_BUY` |
+| `'xxx' - constant expression required` | switch/case 中用了变量 | 改用 if/else |
+
+---
+
+## 版本升级说明 (v1 → v2)
+
+| 改进项 | v1 | v2 |
+|--------|----|----|
+| 完整可编译模板 | ❌ 只有片段 | ✅ 完整 EA，5个替换区 |
+| 指标调用 | 孤立代码 | 三段式（全局→OnInit→OnTick） |
+| SL/TP=0 处理 | ❌ | ✅ 条件判断 |
+| 最小止损距离 | ❌ | ✅ SYMBOL_TRADE_STOPS_LEVEL |
+| 挂单操作 | ❌ | ✅ Stop/Limit 全覆盖 |
+| 错误处理 | ❌ | ✅ 返回值检查+日志 |
+| 信号枚举 | 混用多种 | ✅ 统一 ENUM_SIGNAL |
+| 日志系统 | Print 片段 | ✅ LogTrade/LogSignal/LogError |
+| WarmupIndicator | ArraySetAsSeries 反转混乱 | ✅ 统一正序 |
+
